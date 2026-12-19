@@ -18,6 +18,17 @@ line of the panel is not used.
 Registers: 0x81 = LEDs PB0..PB5 (0 = on), 0x84 = the five extra LEDs (patched firmware,
 1 = on), 0x49 / 0x4A = raw PINC / PIND (buttons, 0 = pressed).
 
+
+<img width="360" src="https://github.com/user-attachments/assets/5dcda767-59aa-433f-b2b8-a73c5554c56a" />
+
+<img width="360" src="https://github.com/user-attachments/assets/3e2dede9-74af-48da-881b-fa30f48bb090" />
+
+<img width="360" src="https://github.com/user-attachments/assets/2c7d5dfd-b827-443e-bab5-1ebb38b0b026" />
+
+<img width="360" src="https://github.com/user-attachments/assets/17899445-90f4-4977-9de8-a33cc368ab74" />
+
+
+
 ## Firmware
 
 What it does:
