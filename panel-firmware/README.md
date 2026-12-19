@@ -19,6 +19,10 @@ Wire these pins to the LEDs at the panel connector. The polarity is handled in t
 read as 1 in register 0x4A, so they give no button events. Nothing else is changed: buttons,
 register 0x81, INT, fuses.
 
+## Firmware
+You can just download a `x201t_led_panel_new-firmware` and flash ATmega48V or try to patch it using info below.
+
+
 ## What the patch changes
 
 - 0x99E: `in r23,PIND; sts 0x14A,r23` -> `rcall 0xC68; nop; nop`
