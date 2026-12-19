@@ -1,0 +1,83 @@
+DT_COMPAT_ZMK_KSCAN_X201T_PANEL := zmk,kscan-x201t-panel
+
+config X201T_STATUSBAR
+    bool "ThinkPad X201 Tablet status bar panel (buttons and LEDs)"
+    default $(dt_compat_enabled,$(DT_COMPAT_ZMK_KSCAN_X201T_PANEL))
+    select ZMK_HID_INDICATORS
+    help
+      The bezel panel of the X201 Tablet: its ATmega48 is read with software I2C
+      (node "zmk,kscan-x201t-panel"). The buttons are a kscan device. Caps / Num Lock follow
+      the host keyboard LEDs; power and sleep follow the USB state, or the PC when it runs the
+      daemon of linux/; AC, battery, drive, Wi-Fi, Bluetooth and WWAN are set by that daemon
+      (X201T_STATUSBAR_HOST_LEDS).
+
+if X201T_STATUSBAR
+
+config X201T_STATUSBAR_HOST_LEDS
+    bool "Own USB HID interface for the LEDs the PC drives"
+    default y
+    depends on USB_DEVICE_HID
+    help
+      A separate USB HID interface with one vendor-defined 2-byte output report:
+      AC, battery orange / green, drive, Wi-Fi, Bluetooth, WWAN, power, sleep.
+      The ZMK keyboard and its LED report are not changed. Needs one more USB HID device than
+      the keyboard has without it: raise CONFIG_USB_HID_DEVICE_COUNT by one (in the shield's
+      Kconfig.defconfig or .conf) and set X201T_STATUSBAR_HID_DEVICE to the free one.
+
+config X201T_STATUSBAR_HID_DEVICE
+    string "USB HID device of the status bar interface"
+    default "HID_1"
+    depends on X201T_STATUSBAR_HOST_LEDS
+    help
+      HID_0 is the ZMK keyboard. Use the next free one when another module (a touchpad, say)
+      already registers HID_1.
+
+config X201T_STATUSBAR_POWER_LEDS_IN_SLEEP
+    bool "Keep the AC and battery LEDs on while the host sleeps"
+    depends on X201T_STATUSBAR_HOST_LEDS
+    help
+      The PC does not update them while it sleeps: the last state is shown.
+      Off by default to save power: only the sleep LED is lit while the host sleeps.
+      Drive, Wi-Fi, Bluetooth and WWAN are always off while the host sleeps.
+
+config X201T_STATUSBAR_SLEEP_BLINK
+    bool "Sleep LED blinks while the host sleeps"
+    default y
+    help
+      Saves LED current (about half with the default 2 s on / 2 s off); the panel is only
+      written at each change. n: the sleep LED is lit all the time.
+
+config X201T_STATUSBAR_SLEEP_BLINK_PERIOD_MS
+    int "Blink period of the sleep LED"
+    default 4000
+    depends on X201T_STATUSBAR_SLEEP_BLINK
+
+config X201T_STATUSBAR_SLEEP_BLINK_ON_MS
+    int "On time of the sleep LED in each period"
+    default 2000
+    depends on X201T_STATUSBAR_SLEEP_BLINK
+    help
+      Half the period: a square wave. A short flash (e.g. 200) saves even more.
+
+config X201T_STATUSBAR_BOOT_TEST
+    bool "Running light over all LEDs at power-up"
+    default y
+    help
+      Once after power-up, as soon as the panel answers (not after the host wakes up): each LED
+      lights alone, one after the other, then the normal state is shown.
+
+config X201T_STATUSBAR_BOOT_TEST_STEP_MS
+    int "Time per LED of the power-up running light"
+    default 120
+    depends on X201T_STATUSBAR_BOOT_TEST
+
+
+config X201T_STATUSBAR_THREAD_PRIORITY
+    int "Priority of the panel polling thread (preemptible)"
+    default 12
+
+config X201T_STATUSBAR_STACK_SIZE
+    int "Stack size of the panel polling thread"
+    default 768
+
+endif

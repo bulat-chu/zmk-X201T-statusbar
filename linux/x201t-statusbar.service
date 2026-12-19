@@ -1,0 +1,18 @@
+[Unit]
+Description=X201 Tablet status bar LEDs (ZMK module zmk-X201T-statusbar)
+After=systemd-modules-load.service
+
+[Service]
+ExecStartPre=-/sbin/modprobe -a uleds ledtrig-netdev ledtrig-timer
+ExecStart=/usr/local/lib/x201t-statusbar/x201t-statusbar
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+# needs root for /dev/uleds, /dev/hidraw* and the LED trigger files in /sys
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

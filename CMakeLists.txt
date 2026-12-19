@@ -1,0 +1,5 @@
+if(CONFIG_X201T_STATUSBAR)
+  zephyr_include_directories(include)
+  target_sources(app PRIVATE src/x201t_panel.c src/statusbar.c)
+  target_sources_ifdef(CONFIG_X201T_STATUSBAR_HOST_LEDS app PRIVATE src/hid_leds.c)
+endif()

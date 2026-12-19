@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""X201 Tablet status bar on a ZMK keyboard ("the adapter"): LEDs driven by the PC.
+
+The keyboard firmware (ZMK module zmk-X201T-statusbar) has its own USB HID interface with one 2-byte
+vendor output report. This daemon creates kernel LEDs with uleds,
+
+    x201t::ac  x201t::battery-orange  x201t::battery-green  x201t::disk
+    x201t::wifi  x201t::bluetooth  x201t::wwan  x201t::power  x201t::sleep
+
+and sends their state to the adapter (hidraw) whenever one of them changes. They are ordinary
+LEDs in /sys/class/leds: kernel triggers drive Bluetooth / WWAN (and the disk with SATA disks);
+the daemon drives AC / battery (from power_supply), power, Wi-Fi (rfkill + link and traffic from
+the netdev trigger on two helper LEDs) and, for NVMe, the disk; the system-sleep hook drives sleep.
+Mostly event driven (uleds, netlink uevents). Timers: the battery level once a minute (not every
+battery reports capacity changes), the disk statistics every 100 ms when the kernel has no
+trigger for the disks (disk-activity is for SATA only), the Wi-Fi flashes while not connected.
+
+Settings: /etc/x201t-statusbar.conf (see x201t-statusbar.conf). Runs as root (systemd service).
+"""
+
+import errno
+import fcntl
+import fnmatch
+import glob
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+SYS = os.environ.get("X201T_SYS", "/sys")
+DEV = os.environ.get("X201T_DEV", "/dev")
+CONF = os.environ.get("X201T_CONF", "/etc/x201t-statusbar.conf")
+
+# report bits, as in the firmware (include/x201t_statusbar.h)
+LEDS = [  # (uleds name, bit)
+    ("x201t::ac", 0),
+    ("x201t::battery-orange", 1),
+    ("x201t::battery-green", 2),
+    ("x201t::disk", 3),
+    ("x201t::wifi", 4),
+    ("x201t::bluetooth", 5),
+    ("x201t::wwan", 6),
+    ("x201t::power", 8),
+    ("x201t::sleep", 9),
+]
+# first bytes of the report descriptor of the status bar interface (usage page 0xFF00, usage 0x58)
+DESC_PREFIX = bytes.fromhex("0600ff0958a101")
+
+DEFAULTS = {
+    "DISK_TRIGGER": "auto",       # disk-activity if all disks are SATA, else poll
+    "DISK_BLINK_MS": "200",       # poll: blink period on disk activity (polled twice per period)
+    "WIFI_TRIGGER": "auto",       # flashes while on, on while connected, blinks on traffic;
+                                  # netdev: only while connected; or rfkillN, none, any trigger
+    "WIFI_IDLE_PERIOD_MS": "900",  # auto, Wi-Fi on but not connected: a flash every 900 ms
+    "WIFI_IDLE_ON_MS": "100",     # of 100 ms
+    "WIFI_BLINK_MS": "250",       # period of the Wi-Fi traffic blinking (netdev): on + off
+    "BLUETOOTH_TRIGGER": "auto",  # bluetooth-power, else rfkillN of type bluetooth
+    "WWAN_TRIGGER": "auto",       # rfkillN of type wwan
+    "POWER_LEDS": "auto",         # auto: AC / battery from power_supply; off: leave them alone
+    "LOW_PCT": "25",
+    "CRIT_PCT": "10",
+}
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(value)
+        return True
+    except OSError:
+        return False
+
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    conf[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return conf
+
+
+def conf_int(conf, key):
+    try:
+        return int(conf[key])
+    except ValueError:
+        log(f"{CONF}: {key}={conf[key]} is not a number, using {DEFAULTS[key]}")
+        return int(DEFAULTS[key])
+
+
+# ------------------------------------------------------------------ uleds
+
+
+class Led:
+    def __init__(self, name, bit):
+        self.name, self.bit = name, bit
+        self.sysfs = os.path.join(SYS, "class/leds", name)
+        self.fd = os.open(os.path.join(DEV, "uleds"), os.O_RDWR | os.O_NONBLOCK)
+        os.write(self.fd, struct.pack("64si", name.encode(), 1))
+        self.on = False
+
+    def read_events(self):
+        """True if the brightness changed (reads everything queued)."""
+        changed = False
+        while True:
+            try:
+                data = os.read(self.fd, 4)
+            except BlockingIOError:
+                return changed
+            if len(data) < 4:
+                return changed
+            on = struct.unpack("i", data)[0] > 0
+            changed |= on != self.on
+            self.on = on
+
+    def triggers(self):
+        return read(os.path.join(self.sysfs, "trigger")).replace("[", "").replace("]", "").split()
+
+    def current_trigger(self):
+        for t in read(os.path.join(self.sysfs, "trigger")).split():
+            if t.startswith("["):
+                return t.strip("[]")
+        return "none"
+
+    def set_trigger(self, trigger):
+        if trigger not in self.triggers():
+            trigger = "none"
+        if trigger != self.current_trigger():
+            write(os.path.join(self.sysfs, "trigger"), trigger)
+
+    def set(self, on):
+        write(os.path.join(self.sysfs, "brightness"), "1" if on else "0")
+
+    def set_netdev(self, dev, period_ms, link=True, traffic=True):
+        """Trigger netdev on dev: with traffic blinks on tx / rx with period_ms; with link on
+        while the link is up."""
+        self.set_trigger("netdev")
+        if self.current_trigger() != "netdev":
+            return False
+        attr = lambda a: os.path.join(self.sysfs, a)
+        if read(attr("device_name")) != dev:
+            write(attr("device_name"), dev)
+        t = "1" if traffic else "0"
+        for a, v in (("link", "1" if link else "0"), ("tx", t), ("rx", t)):
+            if read(attr(a)) != v:
+                write(attr(a), v)
+        # interval = off time = on time of one blink; read back rounded to jiffies
+        half = max(1, period_ms // 2)
+        try:
+            now = int(read(attr("interval"), "0"))
+        except ValueError:
+            now = 0
+        if abs(now - half) > 10:
+            write(attr("interval"), str(half))
+        return True
+
+
+# ------------------------------------------------------------------ hidraw
+
+
+PROTOCOL_VERSION = 1  # feature report of the firmware (X201T_HOST_PROTOCOL_VERSION)
+
+
+def HIDIOCGFEATURE(length):
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x07  # _IOWR('H', 0x07, len)
+
+
+class Adapter:
+    def __init__(self):
+        self.fd = None
+        self.node = None
+
+    def find(self):
+        for d in sorted(glob.glob(os.path.join(SYS, "class/hidraw/hidraw*"))):
+            try:
+                with open(os.path.join(d, "device/report_descriptor"), "rb") as f:
+                    if f.read(len(DESC_PREFIX)) == DESC_PREFIX:
+                        return os.path.join(DEV, os.path.basename(d))
+            except OSError:
+                continue
+        return None
+
+    def open(self):
+        node = self.find()
+        if node is None or node == self.node:
+            return False
+        self.close()
+        try:
+            self.fd = os.open(node, os.O_WRONLY)
+        except OSError as e:
+            log(f"cannot open {node}: {e}")
+            return False
+        self.node = node
+        log(f"status bar at {node}")
+        self.check_version()
+        return True
+
+    def check_version(self):
+        buf = bytearray(2)  # report ID 0 (none), version
+        try:
+            fcntl.ioctl(self.fd, HIDIOCGFEATURE(len(buf)), buf)
+        except OSError as e:
+            log(f"{self.node}: no protocol version ({e.strerror}), firmware older than version 1?")
+            return
+        if buf[1] != PROTOCOL_VERSION:
+            log(f"{self.node}: firmware protocol version {buf[1]}, this daemon knows "
+                f"{PROTOCOL_VERSION}: update the daemon or the firmware")
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd, self.node = None, None
+
+    def send(self, bits):
+        if self.fd is None:
+            return
+        try:
+            # no report IDs: the first byte is 0 and is not sent
+            os.write(self.fd, bytes([0, bits & 0xFF, (bits >> 8) & 0xFF]))
+        except OSError as e:
+            log(f"{self.node}: {e}")
+            self.close()
+
+
+# ------------------------------------------------------------------ uevents
+
+
+def uevent_socket():
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)  # NETLINK_KOBJECT_UEVENT
+    s.bind((0, 1))  # kernel events
+    s.setblocking(False)
+    return s
+
+
+def uevents(sock):
+    """Subsystems of all queued uevents; None if events were lost."""
+    subsystems = set()
+    while True:
+        try:
+            msg = sock.recv(65536)
+        except BlockingIOError:
+            return subsystems
+        except OSError as e:
+            if e.errno == errno.ENOBUFS:
+                return None
+            raise
+        for field in msg.split(b"\0"):
+            if field.startswith(b"SUBSYSTEM="):
+                subsystems.add(field[10:].decode(errors="replace"))
+
+
+# ------------------------------------------------------------------ policy
+
+
+def rfkill_trigger(kind):
+    for r in sorted(glob.glob(os.path.join(SYS, "class/rfkill/rfkill*"))):
+        if read(os.path.join(r, "type")) == kind:
+            return os.path.basename(r)
+    return "none"
+
+
+def wifi_interface():
+    for p in sorted(glob.glob(os.path.join(SYS, "class/net/*/phy80211"))):
+        return os.path.basename(os.path.dirname(p))
+    return None
+
+
+def pick(led, pattern):
+    for t in led.triggers():
+        if fnmatch.fnmatch(t, pattern):
+            return t
+    return None
+
+
+def physical_disks():
+    """{name: is SATA/PATA} of the real disks (not loop, ram, zram, dm, md)."""
+    disks = {}
+    for b in sorted(glob.glob(os.path.join(SYS, "block/*"))):
+        name = os.path.basename(b)
+        if name.startswith(("loop", "ram", "zram")) or not os.path.exists(os.path.join(b, "device")):
+            continue
+        disks[name] = "/ata" in os.path.realpath(b)
+    return disks
+
+
+class DiskPoll:
+    """Disk LED from the I/O counters in /sys/block/*/stat: blinks while there is I/O."""
+
+    def __init__(self):
+        self.led, self.paths, self.half, self.last, self.next = None, [], 0.1, None, None
+
+    def enable(self, led, disks, period_ms):
+        paths = [os.path.join(SYS, "block", d, "stat") for d in disks]
+        half = max(0.02, period_ms / 2000)
+        if self.led is led and self.paths == paths and self.half == half:
+            return
+        if self.led is None:
+            log(f"disk LED: polling {', '.join(disks) or 'no disks'} every {half * 1000:.0f} ms")
+        self.led, self.paths, self.half, self.last = led, paths, half, None
+        self.next = time.monotonic()
+
+    def disable(self):
+        if self.led is not None and self.led.on:
+            self.led.set(False)
+        self.led, self.next = None, None
+
+    def counters(self):
+        total = 0
+        for p in self.paths:
+            f = read(p).split()
+            if len(f) >= 9:
+                # reads + writes completed (+ discards, flushes), in flight
+                total += sum(int(f[i]) for i in (0, 4, 11, 15) if i < len(f)) + int(f[8])
+        return total
+
+    def tick(self):
+        if self.led is None or time.monotonic() < self.next:
+            return
+        self.next = time.monotonic() + self.half
+        now = self.counters()
+        active = self.last is not None and now != self.last
+        self.last = now
+        if self.led.on:
+            self.led.set(False)  # off for at least half a period: blinks while busy
+        elif active:
+            self.led.set(True)
+
+
+disk_poll = DiskPoll()
+
+
+def disk_trigger(conf, led):
+    """Kernel trigger for the disk LED, or None when the daemon polls."""
+    want = conf["DISK_TRIGGER"]
+    disks = physical_disks()
+    if want == "auto":
+        if disks and all(disks.values()) and "disk-activity" in led.triggers():
+            want = "disk-activity"
+        else:
+            want = "poll"
+    if want != "poll":
+        disk_poll.disable()
+        return want
+    disk_poll.enable(led, list(disks), conf_int(conf, "DISK_BLINK_MS"))
+    return None
+
+
+def wifi_enabled():
+    """Wi-Fi switched on: an rfkill switch of type wlan not blocked (soft or hard)."""
+    states = [read(os.path.join(r, "state"))
+              for r in glob.glob(os.path.join(SYS, "class/rfkill/rfkill*"))
+              if read(os.path.join(r, "type")) == "wlan"]
+    if states:  # the radio and a platform switch: every one must be unblocked (1)
+        return all(st == "1" for st in states)
+    return wifi_interface() is not None
+
+
+class WifiLed:
+    """WIFI_TRIGGER=auto: off while Wi-Fi is switched off; short flashes while it is on but not
+    connected (WIFI_IDLE_ON_MS every WIFI_IDLE_PERIOD_MS); on while connected, going dark in the
+    beat of the traffic (WIFI_BLINK_MS). No kernel trigger does this: link and traffic come from
+    the netdev trigger on two hidden helper LEDs, the daemon combines them with rfkill."""
+
+    def __init__(self):
+        self.led, self.link, self.traffic, self.enabled, self.next = None, None, None, False, None
+        self.idle_period, self.idle_on = 0.9, 0.1
+
+    def enable(self, led, link, traffic, idle_period_ms, idle_on_ms):
+        self.led, self.link, self.traffic = led, link, traffic
+        self.idle_period = max(0.05, idle_period_ms / 1000)
+        self.idle_on = min(max(0.0, idle_on_ms / 1000), self.idle_period)
+        self.enabled = wifi_enabled()
+
+    def disable(self):
+        self.led, self.next = None, None
+
+    def update(self):
+        if self.led is None:
+            return
+        self.next = None
+        if not self.enabled:
+            on = False
+        elif self.link is not None and self.link.on:  # connected
+            on = not (self.traffic is not None and self.traffic.on)
+        else:  # switched on, not connected: flashes in a fixed beat
+            now = time.monotonic()
+            phase = now % self.idle_period
+            on = phase < self.idle_on
+            self.next = now - phase + (self.idle_on if on else self.idle_period)
+        if on != self.led.on:
+            self.led.set(on)
+
+
+wifi_led = WifiLed()
+
+
+def wifi_setup(conf, led, helpers):
+    """Configure the Wi-Fi LED; False: use a plain trigger."""
+    want = conf["WIFI_TRIGGER"]
+    link, traffic = helpers
+    if want != "auto":
+        wifi_led.disable()
+        for h in helpers:  # not needed: no netdev events for nothing
+            if h is not None:
+                h.set_trigger("none")
+    if want not in ("auto", "netdev"):
+        return False
+    period = conf_int(conf, "WIFI_BLINK_MS")
+    dev = wifi_interface()
+    if want == "netdev":
+        return bool(dev) and led.set_netdev(dev, period)
+    led.set_trigger("none")
+    for h, mode in ((link, dict(link=True, traffic=False)), (traffic, dict(link=False))):
+        if h is not None and not (dev and h.set_netdev(dev, period, **mode)):
+            h.set_trigger("none")
+            h.set(False)
+    wifi_led.enable(led, link, traffic,
+                    conf_int(conf, "WIFI_IDLE_PERIOD_MS"), conf_int(conf, "WIFI_IDLE_ON_MS"))
+    return True
+
+
+def apply_triggers(conf, leds, helpers=(None, None)):
+    """Disk, Wi-Fi, Bluetooth and WWAN LEDs: at start, on reload and when devices change."""
+    disk = disk_trigger(conf, leds["x201t::disk"])
+    leds["x201t::disk"].set_trigger(disk or "none")
+    auto = {
+        # not phyNradio / phyNassoc: mac80211 sets them only on a change, so attached while
+        # the radio is already on they stay dark until Wi-Fi is restarted
+        "x201t::wifi": lambda l: rfkill_trigger("wlan"),
+        "x201t::bluetooth": lambda l: pick(l, "bluetooth-power") or rfkill_trigger("bluetooth"),
+        "x201t::wwan": lambda l: rfkill_trigger("wwan"),
+    }
+    keys = {"x201t::wifi": "WIFI_TRIGGER",
+            "x201t::bluetooth": "BLUETOOTH_TRIGGER", "x201t::wwan": "WWAN_TRIGGER"}
+    for name, key in keys.items():
+        want = conf[key]
+        if name == "x201t::wifi":
+            if wifi_setup(conf, leds[name], helpers):
+                continue
+            want = "auto" if want == "netdev" else want
+        leds[name].set_trigger(auto[name](leds[name]) if want == "auto" else want)
+
+
+def power_state(conf):
+    """(ac, orange, green, blink) from /sys/class/power_supply."""
+    have_mains = online = False
+    bat = None
+    for d in sorted(glob.glob(os.path.join(SYS, "class/power_supply/*"))):
+        kind = read(os.path.join(d, "type"))
+        if kind in ("Mains", "USB", "USB_C", "USB_PD"):
+            have_mains = True
+            online |= read(os.path.join(d, "online")) == "1"
+        elif kind == "Battery" and read(os.path.join(d, "scope")) != "Device" and bat is None:
+            bat = d
+    ac = online if have_mains else True  # a desktop without a mains entry: always on
+    if bat is None:
+        return ac, False, False, False
+    status = read(os.path.join(bat, "status"))
+    try:
+        cap = int(read(os.path.join(bat, "capacity"), "100"))
+    except ValueError:
+        cap = 100
+    low, crit = conf_int(conf, "LOW_PCT"), conf_int(conf, "CRIT_PCT")
+    if status == "Charging":
+        return ac, True, False, False
+    if status == "Discharging" and cap <= crit:
+        return ac, True, False, True
+    if status == "Discharging" and cap <= low:
+        return ac, True, False, False
+    return ac, False, True, False
+
+
+def apply_power(conf, leds):
+    if conf["POWER_LEDS"] == "off":
+        return
+    ac, orange, green, blink = power_state(conf)
+    leds["x201t::ac"].set(ac)
+    leds["x201t::battery-green"].set(green)
+    o = leds["x201t::battery-orange"]
+    if blink and "timer" in o.triggers():
+        if o.current_trigger() != "timer":
+            o.set_trigger("timer")  # kernel blinks it (500 ms / 500 ms)
+    else:
+        o.set_trigger("none")
+        o.set(orange)
+
+
+# ------------------------------------------------------------------ main
+
+
+def main():
+    conf = load_conf()
+    leds = {}
+    for name, bit in LEDS:
+        try:
+            leds[name] = Led(name, bit)
+        except OSError as e:
+            log(f"uleds: {e} (modprobe uleds?)")
+            return 1
+    helpers = []  # Wi-Fi link and traffic (see WifiLed); not sent to the adapter
+    for name in ("x201t-helper::wifi-link", "x201t-helper::wifi-traffic"):
+        try:
+            helpers.append(Led(name, None))
+        except OSError:
+            helpers.append(None)
+    adapter = Adapter()
+    sock = uevent_socket()
+
+    def bits():
+        return sum(1 << l.bit for l in leds.values() if l.on)
+
+    stop = []
+    reload = []
+    # select() is restarted after a signal (PEP 475): wake it through a pipe
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stop.append(1))
+    signal.signal(signal.SIGHUP, lambda *a: reload.append(1))
+
+    time.sleep(0.2)  # let udev see the new LEDs
+    leds["x201t::sleep"].set(False)
+    leds["x201t::power"].set(True)
+    apply_triggers(conf, leds, helpers)
+    apply_power(conf, leds)
+    next_power = time.monotonic() + 60
+    adapter.open()
+    sent = None
+
+    fds = {l.fd: l for l in leds.values()}
+    fds.update({h.fd: h for h in helpers if h is not None})
+    while not stop:
+        due = min(t for t in (next_power, disk_poll.next, wifi_led.next) if t is not None)
+        timeout = max(0.0, due - time.monotonic())
+        try:
+            ready, _, _ = select.select(list(fds) + [sock, wake_r], [], [], timeout)
+        except InterruptedError:
+            ready = []
+        if wake_r in ready:
+            try:
+                os.read(wake_r, 512)
+            except BlockingIOError:
+                pass
+        for fd in ready:
+            if fd in fds:
+                fds[fd].read_events()
+        if sock in ready:
+            subs = uevents(sock)
+            if subs is None or "hidraw" in subs:
+                if adapter.open():
+                    sent = None  # new adapter (or replugged): send everything
+                elif adapter.fd is not None and adapter.find() is None:
+                    adapter.close()
+            if subs is None or subs & {"rfkill", "ieee80211", "bluetooth", "net", "block"}:
+                apply_triggers(conf, leds, helpers)
+            if subs is None or "power_supply" in subs:
+                apply_power(conf, leds)
+        if reload:  # SIGHUP: after resume, or after editing the config
+            reload.clear()
+            conf = load_conf()
+            leds["x201t::sleep"].set(False)
+            leds["x201t::power"].set(True)
+            apply_triggers(conf, leds, helpers)
+            apply_power(conf, leds)
+            sent = None
+        if time.monotonic() >= next_power:
+            apply_power(conf, leds)
+            next_power = time.monotonic() + 60
+        disk_poll.tick()
+        wifi_led.update()
+        for l in leds.values():  # pick up what the writes above changed
+            l.read_events()
+        b = bits()
+        if b != sent and adapter.fd is not None:
+            adapter.send(b)
+            sent = b if adapter.fd is not None else None
+
+    adapter.send(0)  # shutdown / reboot / service stopped: all PC-driven LEDs off
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

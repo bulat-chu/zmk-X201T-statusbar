@@ -1,0 +1,34 @@
+description: |
+  ThinkPad X201 Tablet bezel panel. Its ATmega48 (I2C slave) scans the buttons and drives
+  six LEDs; it is read here with software I2C, slow enough for the ATmega at 1 MHz.
+  The kscan device has one row; column i is the panel input inputs[i].
+
+compatible: "zmk,kscan-x201t-panel"
+
+include: kscan.yaml
+
+properties:
+  sda-gpios:
+    type: phandle-array
+    required: true
+  scl-gpios:
+    type: phandle-array
+    required: true
+  address:
+    type: int
+    default: 0x10
+    description: 7-bit I2C address of the panel ATmega.
+  inputs:
+    type: array
+    default: [0, 1, 3, 8]
+    description: |
+      Panel input of each kscan column: 0..7 = PD0..PD7, 8..11 = PC0..PC3.
+      Default: col 0 = tablet menu (PD0), 1 = lock (PD1), 2 = rotate (PD3), 3 = undo arrow (PC0).
+  poll-period-ms:
+    type: int
+    default: 20
+    description: Polling period; a change is accepted after two equal readings.
+  half-period-us:
+    type: int
+    default: 12
+    description: Half of the I2C clock period (12 us = about 40 kHz).
