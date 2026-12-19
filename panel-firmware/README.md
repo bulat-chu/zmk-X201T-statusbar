@@ -13,6 +13,16 @@ the patch the module works as well; these five LEDs just stay dark.
 | 0x40 | PD6 | pin 10 of the MLF package | HIGH | BLUETOOTH |
 | 0x80 | PD7 | TP9 | LOW | WIFI |
 
+<img width="360" src="https://github.com/user-attachments/assets/5dcda767-59aa-433f-b2b8-a73c5554c56a" />
+
+<img width="360" src="https://github.com/user-attachments/assets/3e2dede9-74af-48da-881b-fa30f48bb090" />
+
+<img width="360" src="https://github.com/user-attachments/assets/2c7d5dfd-b827-443e-bab5-1ebb38b0b026" />
+
+<img width="360" src="https://github.com/user-attachments/assets/17899445-90f4-4977-9de8-a33cc368ab74" />
+
+
+
 Wire these pins to the LEDs at the panel connector. The polarity is handled in the firmware
 (XOR 0xB4); after reset 0x84 = 0, all five off. Write: `S 20 84 val P`, then wait about 1 ms
 (the ATmega does not answer its address until it has handled the STOP). PD2 / PD4..PD7 always
