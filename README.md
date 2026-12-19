@@ -18,6 +18,16 @@ line of the panel is not used.
 Registers: 0x81 = LEDs PB0..PB5 (0 = on), 0x84 = the five extra LEDs (patched firmware,
 1 = on), 0x49 / 0x4A = raw PINC / PIND (buttons, 0 = pressed).
 
+## Additional wiring for "DISK WWAN POWER BLUETOOTH WIFI" LEDs
+
+| Pin | On the panel board | LED |
+|---|---|---|---|
+| PD2 | TP11 | DISK |
+| PD4 | TP7 | WWAN |
+| PD5 | TP8 | POWER |
+| PD6 | pin 10 of the ATmega | BLUETOOTH |
+| PD7 | TP9 |  WIFI |
+
 
 <img width="360" src="https://github.com/user-attachments/assets/5dcda767-59aa-433f-b2b8-a73c5554c56a" />
 
