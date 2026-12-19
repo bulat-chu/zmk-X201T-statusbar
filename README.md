@@ -21,7 +21,7 @@ Registers: 0x81 = LEDs PB0..PB5 (0 = on), 0x84 = the five extra LEDs (patched fi
 ## Additional wiring for "DISK WWAN POWER BLUETOOTH WIFI" LEDs
 
 | Pin | On the panel board | LED |
-|---|---|---|---|
+|---|---|---|
 | PD2 | TP11 | DISK |
 | PD4 | TP7 | WWAN |
 | PD5 | TP8 | POWER |
