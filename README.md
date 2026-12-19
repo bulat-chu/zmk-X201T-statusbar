@@ -18,7 +18,8 @@ line of the panel is not used.
 Registers: 0x81 = LEDs PB0..PB5 (0 = on), 0x84 = the five extra LEDs (patched firmware,
 1 = on), 0x49 / 0x4A = raw PINC / PIND (buttons, 0 = pressed).
 
-## Additional wiring for "DISK WWAN POWER BLUETOOTH WIFI" LEDs
+## Solder an additional wiring for "DISK WWAN POWER BLUETOOTH WIFI" LEDs
+
 
 | Pin | On the panel board | LED |
 |---|---|---|
@@ -36,6 +37,13 @@ Registers: 0x81 = LEDs PB0..PB5 (0 = on), 0x84 = the five extra LEDs (patched fi
 <img width="360" src="https://github.com/user-attachments/assets/2c7d5dfd-b827-443e-bab5-1ebb38b0b026" />
 
 <img width="360" src="https://github.com/user-attachments/assets/17899445-90f4-4977-9de8-a33cc368ab74" />
+
+Cut this (red) bridge between PD6 and PD7 (between blue pins)
+
+<img width="360" src="https://github.com/user-attachments/assets/b94f0434-4539-4f14-bac4-4763a2e2055f" />
+
+<img width="360" src="https://github.com/user-attachments/assets/7d9923bc-a9bf-497e-ba73-2988505e2bc5" />
+
 
 
 
