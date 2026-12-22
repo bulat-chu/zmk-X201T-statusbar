@@ -124,8 +124,9 @@ The order of the running light is `boot_test_order[]` in `src/statusbar.c`.
 
 See [`linux/README.md`](linux/README.md): the daemon creates kernel LEDs `x201t::*` with uleds
 and sends them to the HID interface. Drive (SATA trigger or NVMe statistics), Wi-Fi (off /
-flashing while not connected / on / blinking on traffic), Bluetooth, WWAN, AC, battery, power,
-and sleep through a system-sleep hook.
+flashing while not connected / on / blinking on traffic), Bluetooth, WWAN, AC, battery (green /
+orange, steady or blinking as the battery LED of a ThinkPad), power, and sleep through a
+system-sleep hook.
 
 ## License
 

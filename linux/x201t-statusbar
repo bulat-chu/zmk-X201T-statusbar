@@ -9,7 +9,7 @@ vendor output report. This daemon creates kernel LEDs with uleds,
 
 and sends their state to the adapter (hidraw) whenever one of them changes. They are ordinary
 LEDs in /sys/class/leds: kernel triggers drive Bluetooth / WWAN (and the disk with SATA disks);
-the daemon drives AC / battery (from power_supply), power, Wi-Fi (rfkill + link and traffic from
+the daemon drives AC / battery (from power_supply, blinking as on a ThinkPad), power, Wi-Fi (rfkill + link and traffic from
 the netdev trigger on two helper LEDs) and, for NVMe, the disk; the system-sleep hook drives sleep.
 Mostly event driven (uleds, netlink uevents). Timers: the battery level once a minute (not every
 battery reports capacity changes), the disk statistics every 100 ms when the kernel has no
@@ -60,8 +60,11 @@ DEFAULTS = {
     "BLUETOOTH_TRIGGER": "auto",  # bluetooth-power, else rfkillN of type bluetooth
     "WWAN_TRIGGER": "auto",       # rfkillN of type wwan
     "POWER_LEDS": "auto",         # auto: AC / battery from power_supply; off: leave them alone
-    "LOW_PCT": "25",
-    "CRIT_PCT": "10",
+    "LOW_PCT": "20",              # battery: orange below this (as on a ThinkPad)
+    "CRIT_PCT": "5",              # battery: orange blinks fast below this
+    "CHARGED_PCT": "80",          # battery: charging, green blinks slowly below this
+    "BAT_SLOW_BLINK_MS": "2000",  # period of the slow blinking (charging)
+    "BAT_FAST_BLINK_MS": "500",   # period of the fast blinking (almost empty, battery error)
 }
 
 
@@ -461,48 +464,131 @@ def apply_triggers(conf, leds, helpers=(None, None)):
         leds[name].set_trigger(auto[name](leds[name]) if want == "auto" else want)
 
 
-def power_state(conf):
-    """(ac, orange, green, blink) from /sys/class/power_supply."""
-    have_mains = online = False
-    bat = None
+OFF, ON, SLOW, FAST = "off", "on", "slow", "fast"  # modes of a daemon-driven LED
+BATTERY_ERRORS = {"Dead", "Overheat", "Over voltage", "Unspecified failure", "Cold",
+                  "Watchdog timer expire", "Safety timer expire", "Over current"}
+
+
+def batteries():
+    """Directories of the system batteries that are present (not those of mice, phones, ...)."""
+    found = []
     for d in sorted(glob.glob(os.path.join(SYS, "class/power_supply/*"))):
-        kind = read(os.path.join(d, "type"))
-        if kind in ("Mains", "USB", "USB_C", "USB_PD"):
+        if read(os.path.join(d, "type")) != "Battery" or read(os.path.join(d, "scope")) == "Device":
+            continue
+        if read(os.path.join(d, "present"), "1") == "0":
+            continue
+        found.append(d)
+    return found
+
+
+def battery_level(bats):
+    """Charge in percent of all batteries together (by energy or charge, else the mean)."""
+    for now_key, full_key in (("energy_now", "energy_full"), ("charge_now", "charge_full")):
+        try:
+            now = sum(int(read(os.path.join(b, now_key))) for b in bats)
+            full = sum(int(read(os.path.join(b, full_key))) for b in bats)
+        except ValueError:
+            continue
+        if full > 0:
+            return min(100, round(100 * now / full))
+    caps = []
+    for b in bats:
+        try:
+            caps.append(int(read(os.path.join(b, "capacity"))))
+        except ValueError:
+            pass
+    return round(sum(caps) / len(caps)) if caps else 100
+
+
+def power_state(conf):
+    """(ac, (green, orange)) from /sys/class/power_supply; each battery LED is OFF, ON, SLOW or FAST.
+
+    As the battery status LED of a ThinkPad of the X201 generation:
+      green              charge >= LOW_PCT (20 %), not charging, or charging above CHARGED_PCT (80 %)
+      orange             charge LOW_PCT..CRIT_PCT (20..5 %)
+      orange, fast       charge < CRIT_PCT (5 %), or a battery error (health)
+      orange, slow       charging below LOW_PCT
+      green, slow        charging, LOW_PCT..CHARGED_PCT
+      off                no battery
+    """
+    have_mains = online = False
+    for d in sorted(glob.glob(os.path.join(SYS, "class/power_supply/*"))):
+        if read(os.path.join(d, "type")) in ("Mains", "USB", "USB_C", "USB_PD"):
             have_mains = True
             online |= read(os.path.join(d, "online")) == "1"
-        elif kind == "Battery" and read(os.path.join(d, "scope")) != "Device" and bat is None:
-            bat = d
     ac = online if have_mains else True  # a desktop without a mains entry: always on
-    if bat is None:
-        return ac, False, False, False
-    status = read(os.path.join(bat, "status"))
-    try:
-        cap = int(read(os.path.join(bat, "capacity"), "100"))
-    except ValueError:
-        cap = 100
+    bats = batteries()
+    if not bats:
+        return ac, (OFF, OFF)
+    if any(read(os.path.join(b, "health")) in BATTERY_ERRORS for b in bats):
+        return ac, (OFF, FAST)
+    level = battery_level(bats)
     low, crit = conf_int(conf, "LOW_PCT"), conf_int(conf, "CRIT_PCT")
-    if status == "Charging":
-        return ac, True, False, False
-    if status == "Discharging" and cap <= crit:
-        return ac, True, False, True
-    if status == "Discharging" and cap <= low:
-        return ac, True, False, False
-    return ac, False, True, False
+    if any(read(os.path.join(b, "status")) == "Charging" for b in bats):
+        if level < low:
+            return ac, (OFF, SLOW)
+        if level < conf_int(conf, "CHARGED_PCT"):
+            return ac, (SLOW, OFF)
+        return ac, (ON, OFF)
+    if level >= low:
+        return ac, (ON, OFF)
+    if level >= crit:
+        return ac, (OFF, ON)
+    return ac, (OFF, FAST)
+
+
+class BlinkLeds:
+    """LEDs the daemon lights steadily or blinks (half the period on, half off) in one beat.
+    An LED is written only when its own state here changes, so a write from outside (the
+    system-sleep hook before hibernation) stays until the next change or reload."""
+
+    def __init__(self):
+        self.modes = {}  # Led -> (mode, period in s)
+        self.shown = {}  # Led -> state last written
+        self.next = None
+
+    def set(self, led, mode, period_ms=1000):
+        new = (mode, max(0.05, period_ms / 1000))
+        if self.modes.get(led) != new:
+            self.modes[led] = new
+            self.shown.pop(led, None)  # write it at the next update
+
+    def forget(self, led):
+        self.modes.pop(led, None)
+        self.shown.pop(led, None)
+
+    def update(self):
+        now = time.monotonic()
+        self.next = None
+        for led, (mode, period) in self.modes.items():
+            if mode in (SLOW, FAST):
+                phase = now % period
+                on = phase < period / 2
+                edge = now - phase + (period / 2 if on else period)
+                self.next = edge if self.next is None else min(self.next, edge)
+            else:
+                on = mode == ON
+            if self.shown.get(led) != on:
+                self.shown[led] = on
+                led.set(on)
+
+
+blink_leds = BlinkLeds()
 
 
 def apply_power(conf, leds):
     if conf["POWER_LEDS"] == "off":
+        for name in ("x201t::battery-green", "x201t::battery-orange"):
+            blink_leds.forget(leds[name])
         return
-    ac, orange, green, blink = power_state(conf)
+    ac, (green, orange) = power_state(conf)
     leds["x201t::ac"].set(ac)
-    leds["x201t::battery-green"].set(green)
-    o = leds["x201t::battery-orange"]
-    if blink and "timer" in o.triggers():
-        if o.current_trigger() != "timer":
-            o.set_trigger("timer")  # kernel blinks it (500 ms / 500 ms)
-    else:
-        o.set_trigger("none")
-        o.set(orange)
+    slow, fast = conf_int(conf, "BAT_SLOW_BLINK_MS"), conf_int(conf, "BAT_FAST_BLINK_MS")
+    for name, mode in (("x201t::battery-green", green), ("x201t::battery-orange", orange)):
+        led = leds[name]
+        led.set_trigger("none")
+        blink_leds.set(led, mode, slow if mode == SLOW else fast)
+    blink_leds.update()
 
 
 # ------------------------------------------------------------------ main
@@ -552,7 +638,8 @@ def main():
     fds = {l.fd: l for l in leds.values()}
     fds.update({h.fd: h for h in helpers if h is not None})
     while not stop:
-        due = min(t for t in (next_power, disk_poll.next, wifi_led.next) if t is not None)
+        due = min(t for t in (next_power, disk_poll.next, wifi_led.next, blink_leds.next)
+                  if t is not None)
         timeout = max(0.0, due - time.monotonic())
         try:
             ready, _, _ = select.select(list(fds) + [sock, wake_r], [], [], timeout)
@@ -580,6 +667,7 @@ def main():
         if reload:  # SIGHUP: after resume, or after editing the config
             reload.clear()
             conf = load_conf()
+            blink_leds.shown.clear()  # write the battery LEDs again
             leds["x201t::sleep"].set(False)
             leds["x201t::power"].set(True)
             apply_triggers(conf, leds, helpers)
@@ -590,6 +678,7 @@ def main():
             next_power = time.monotonic() + 60
         disk_poll.tick()
         wifi_led.update()
+        blink_leds.update()
         for l in leds.values():  # pick up what the writes above changed
             l.read_events()
         b = bits()

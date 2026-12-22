@@ -3,7 +3,7 @@ Description=X201 Tablet status bar LEDs (ZMK module zmk-X201T-statusbar)
 After=systemd-modules-load.service
 
 [Service]
-ExecStartPre=-/sbin/modprobe -a uleds ledtrig-netdev ledtrig-timer
+ExecStartPre=-/sbin/modprobe -a uleds ledtrig-netdev
 ExecStart=/usr/local/lib/x201t-statusbar/x201t-statusbar
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
