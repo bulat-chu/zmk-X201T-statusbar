@@ -120,6 +120,10 @@ Options (`.conf`):
 
 The order of the running light is `boot_test_order[]` in `src/statusbar.c`.
 
+## How to change keymap
+
+To change the keymap see this file `~/zmk-workspace/zmk-thinkpad-keyboard-rp2350b/config/boards/shields/thinkpad_keyboard_statusbar/thinkpad_keyboard_statusbar.keymap`
+
 ## Linux
 
 See [`linux/README.md`](linux/README.md): the daemon creates kernel LEDs `x201t::*` with uleds
