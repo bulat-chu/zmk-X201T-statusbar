@@ -1,8 +1,10 @@
 /*
  * X201 Tablet status bar: what the eleven panel LEDs show.
  *   Caps Lock, Num Lock : host keyboard LEDs (off while the host sleeps)
- *   Power, Sleep        : set by the PC (daemon of linux/: power on while running,
- *                         sleep before suspend, both off at shutdown / hibernate). Until the PC
+ *   Power, Sleep        : set by the PC (daemon of linux/: power on while running and until
+ *                         the PC is off, sleep before suspend, both off at hibernate). While
+ *                         the bus is suspended (sleep, or a PC that is off but keeps USB
+ *                         powered) the PC's power LED is not shown. Until the PC
  *                         sends its first report after power-up or a USB reset: power = USB host
  *                         awake, sleep = USB host suspended.
  *   AC, battery orange / green, drive, Wi-Fi, Bluetooth, WWAN : set by the PC through the
@@ -71,7 +73,8 @@ static uint16_t compute_leds(void) {
     }
 
     if (atomic_get(&host_managed)) {
-        if (host & X201T_HOST_POWER) {
+        /* sleeping: the PC is asleep or off (it may have left its power LED set at shutdown) */
+        if ((host & X201T_HOST_POWER) && !sleeping) {
             lit |= X201T_LED_POWER;
         }
         if (host & X201T_HOST_SLEEP) {

@@ -686,7 +686,10 @@ def main():
             adapter.send(b)
             sent = b if adapter.fd is not None else None
 
-    adapter.send(0)  # shutdown / reboot / service stopped: all PC-driven LEDs off
+    # shutdown / reboot / service stopped: the PC still runs, so only the power LED stays lit. It
+    # goes out with the PC: the adapter loses its USB power, or (USB powered while the PC is off)
+    # the firmware hides the PC's power LED as soon as the bus is suspended.
+    adapter.send(1 << 8)
     return 0
 
 
